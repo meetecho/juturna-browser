@@ -23,8 +23,8 @@
     <h2>Settings</h2>
     <form id="settings">
       <div class="row">
-        <label><span>max threads <span title="onnxruntime-web's WASM pool for person_mask. Empty = auto (min(4, cores/2)).">ⓘ</span></span>
-          <input id="max-threads" type="number" min="1" max="16" step="1" placeholder="auto" style="width:5em">
+        <label><span>max threads <span title="onnxruntime-web's WASM pool for person_mask. 2 by default: more threads spin between masks and burn CPU. Empty = auto (min(4, cores/2)).">ⓘ</span></span>
+          <input id="max-threads" type="number" min="1" max="16" step="1" placeholder="auto" value="2" style="width:5em">
         </label>
       </div>
     </form>
@@ -37,9 +37,9 @@
 
   <canvas id="out"></canvas>
   <table>
-    <tr><th>frames shown</th><td id="shown">0</td><th>fps</th><td id="fps">-</td></tr>
-    <tr><th>latency (capture  > canvas)</th><td id="lat">-</td><th>dropped</th><td id="dropped">0</td></tr>
+    <tr><th>fps shown</th><td id="fps">-</td><th>masks/s</th><td id="mps">-</td></tr>
     <tr><th>segment (ms)</th><td id="seg">-</td><th>composite (ms)</th><td id="comp">-</td></tr>
+    <tr><th>mask age (ms)</th><td id="age">-</td><th>frames shown</th><td id="shown">0</td></tr>
   </table>
   <pre id="log"></pre>
   <video id="cam" playsinline muted hidden></video>
@@ -52,10 +52,13 @@
 import { Juturna } from '../../src/juturna.js';
 import { withTelemetry, showTelemetry } from '../telemetry.js';
 
-const query = new URLSearchParams(location.search);          // ?fps=24&inflight=3&blur=10
+const query = new URLSearchParams(location.search);          // ?fps=60&seg_fps=15&seg_w=256&blur=10
 const W = Number(query.get('width') ?? 640), H = Number(query.get('height') ?? 480);
-const FPS = Number(query.get('fps') ?? 24), MAX_IN_FLIGHT = Number(query.get('inflight') ?? 3);
-const BLUR_PX = Number(query.get('blur') ?? 10);
+const FPS = Number(query.get('fps') ?? 60), BLUR_PX = Number(query.get('blur') ?? 10);
+// the model runs at its own pace on a smaller frame; every camera frame is
+// shown with the latest mask
+const SEG_FPS = Number(query.get('seg_fps') ?? 15), SEG_W = Number(query.get('seg_w') ?? 256);
+const SEG_H = Math.round(SEG_W * H / W);
 const $ = (id) => document.getElementById(id);
 const log = (m) => { $('log').textContent += m + '\n'; };
 const url = (path) => new URL(path, location.href).href;
@@ -70,7 +73,7 @@ function setControlsDisabled(disabled) {
 function buildConfig() {
   const maxThreadsRaw = $('max-threads').value;
   const maxThreads = maxThreadsRaw !== '' ? Number(maxThreadsRaw) : null;
-  const transport = { name: 'browser', max_payload_bytes: Math.max(2000000, W * H * 4 + 4096) };
+  const transport = { name: 'browser', max_payload_bytes: Math.max(2000000, SEG_W * SEG_H * 4 + 4096) };
 
   return { pipeline: { name: 'blur', id: 'blur-canvas-1', folder: '/tmp/juturna/blur-canvas', transport,
     nodes: [
@@ -85,75 +88,96 @@ function buildConfig() {
 
 $('out').width = W; $('out').height = H;
 const outCtx = $('out').getContext('2d');
-const grab = new OffscreenCanvas(W, H).getContext('2d', { willReadFrequently: true });
-// src: the raw RGB+mask frame, read twice (background, foreground).
-const src = new OffscreenCanvas(W, H).getContext('2d', { willReadFrequently: true });
-const bg = new OffscreenCanvas(W, H).getContext('2d');
-const fg = new OffscreenCanvas(W, H).getContext('2d', { willReadFrequently: true });
+// the only pixels read back on the CPU: the small frame for the model
+const grab = new OffscreenCanvas(SEG_W, SEG_H).getContext('2d', { willReadFrequently: true });
+// mask in the alpha channel, at the model's size; drawImage scales it up
+const mask = new OffscreenCanvas(SEG_W, SEG_H).getContext('2d');
+// a stretched copy behind the blurred frame fills its edges, which would
+// otherwise fade into the transparent pixels outside it
+const MARGIN = 3 * BLUR_PX;
+// a mask that never comes back (the node failed, a full queue) would stop the
+// masks for good: after this long the frame in flight counts as lost
+const LOST_MS = 1000;
 
-let jt, pipe, input, stream, running = false, inFlight = 0, sent = 0, shown = 0, dropped = 0;
-const lat = [], seg = [], comp = [], arrivals = [];
+let jt, pipe, input, stream, running = false, inFlight = false, sentAt = 0, nextSeg = 0, maskT = null, shown = 0;
+const seg = [], comp = [], age = [], frames = [], masks = [];
 
-const median = (a) => { if (!a.length) return '-'; const s = [...a].sort((x, y) => x - y); return s[s.length >> 1].toFixed(1); };
+const median = (a) => { if (!a.length) return null; const s = [...a].sort((x, y) => x - y); return s[s.length >> 1]; };
+const rate = (a) => (a.length > 1 ? (a.length - 1) / ((a.at(-1) - a[0]) / 1000) : null);
+const push = (a, v, n = 120) => { a.push(v); if (a.length > n) a.shift(); };
+const fmt = (v) => (v === null ? '-' : v.toFixed(1));
 
-function onFrame() {
+function onFrame(now, md) {
   if (!running) return;
-  if (inFlight >= MAX_IN_FLIGHT) dropped++;
-  else {
-    grab.drawImage($('cam'), 0, 0, W, H);
-    const data = grab.getImageData(0, 0, W, H).data;
-    inFlight++;
-    input.feed({ kind: 'image', payload: { image: new Uint8Array(data.buffer), width: W, height: H, depth: 4, pixel_format: 'rgba', timestamp: sent },
-                 meta: { t: performance.now(), i: sent++ } });
+  const cam = $('cam');
+  const t = md.captureTime ?? now;
+
+  // at most one frame in flight, and no more than SEG_FPS a second
+  if ((!inFlight || now - sentAt > LOST_MS) && now >= nextSeg) {
+    // a schedule, not 'period since the last send': that would round each
+    // period up to whole vsyncs (12 masks/s instead of 15 at 60 Hz)
+    nextSeg = Math.max(nextSeg + 1000 / SEG_FPS, now);
+    grab.drawImage(cam, 0, 0, SEG_W, SEG_H);
+    const data = grab.getImageData(0, 0, SEG_W, SEG_H).data;
+    inFlight = true; sentAt = now;
+    input.feed({ kind: 'image', payload: { image: new Uint8Array(data.buffer), width: SEG_W, height: SEG_H, depth: 4,
+                                           pixel_format: 'rgba', timestamp: shown }, meta: { t } });
   }
-  $('cam').requestVideoFrameCallback(onFrame);
+
+  const t0 = performance.now();
+  if (maskT === null) {
+    // no mask yet: the plain frame
+    outCtx.drawImage(cam, 0, 0, W, H);
+  } else {
+    // all on the visible canvas: drawing the frame into another canvas costs
+    // about 1 ms more per frame. The person, cut out by the mask, then behind
+    // it the blurred frame, then behind that the stretched copy
+    outCtx.globalCompositeOperation = 'copy';
+    outCtx.drawImage(cam, 0, 0, W, H);
+    outCtx.globalCompositeOperation = 'destination-in';
+    outCtx.drawImage(mask.canvas, 0, 0, W, H);
+    outCtx.globalCompositeOperation = 'destination-over';
+    outCtx.filter = `blur(${BLUR_PX}px)`;
+    outCtx.drawImage(cam, 0, 0, W, H);
+    outCtx.drawImage(cam, -MARGIN, -MARGIN, W + 2 * MARGIN, H + 2 * MARGIN);
+    outCtx.filter = 'none';
+    outCtx.globalCompositeOperation = 'source-over';
+    push(age, t - maskT);
+  }
+  push(comp, performance.now() - t0);
+  push(frames, now);
+  shown++;
+  cam.requestVideoFrameCallback(onFrame);
 }
 
 function onOutput({ payload, meta }) {
-  inFlight--;
-  const t0 = performance.now();
-
-  // person_mask returns the same RGB, with the mask (graded, not binary)
-  // in place of alpha.
-  const full = new Uint8ClampedArray(payload.image);
-
-  // background: same RGB, full alpha - otherwise the blur would read
-  // from the mask instead of a flat 255.
-  const bgSrc = new Uint8ClampedArray(full);
-  for (let i = 3; i < bgSrc.length; i += 4) bgSrc[i] = 255;
-  src.putImageData(new ImageData(bgSrc, payload.width, payload.height), 0, 0);
-  bg.clearRect(0, 0, payload.width, payload.height);
-  bg.filter = `blur(${BLUR_PX}px)`;
-  bg.drawImage(src.canvas, 0, 0);
-  bg.filter = 'none';
-
-  // foreground: RGB + mask as alpha, unchanged - drawImage respects the
-  // per-pixel alpha, so the mask's soft edge blends instead of cutting.
-  fg.clearRect(0, 0, payload.width, payload.height);
-  fg.putImageData(new ImageData(full, payload.width, payload.height), 0, 0);
-
-  outCtx.clearRect(0, 0, payload.width, payload.height);
-  outCtx.drawImage(bg.canvas, 0, 0);
-  outCtx.drawImage(fg.canvas, 0, 0);
-
-  shown++;
-  const now = performance.now();
-  lat.push(now - meta.t); seg.push(meta.ms_segment); comp.push(now - t0); arrivals.push(now);
-  for (const a of [lat, seg, comp]) if (a.length > 60) a.shift();
-  while (arrivals.length && now - arrivals[0] > 2000) arrivals.shift();
+  inFlight = false;
+  // person_mask returns the frame with the mask (graded, not binary) in place
+  // of alpha: only the alpha is used, by 'destination-in'
+  mask.putImageData(new ImageData(new Uint8ClampedArray(payload.image), payload.width, payload.height), 0, 0);
+  maskT = meta.t;
+  push(seg, meta.ms_segment);
+  push(masks, performance.now());
 }
 
 setInterval(() => {
-  $('shown').textContent = shown; $('dropped').textContent = dropped;
-  $('fps').textContent = arrivals.length > 1 ? ((arrivals.length - 1) / ((arrivals.at(-1) - arrivals[0]) / 1000)).toFixed(1) : '-';
-  $('lat').textContent = median(lat) + ' ms'; $('seg').textContent = median(seg); $('comp').textContent = median(comp);
+  const now = performance.now();
+  while (frames.length && now - frames[0] > 2000) frames.shift();
+  while (masks.length && now - masks[0] > 2000) masks.shift();
+  // for whoever measures from outside (a test, the devtools console)
+  window.blurStats = { fps: rate(frames), masksPerSecond: rate(masks), segmentMs: median(seg),
+                       compositeMs: median(comp), maskAgeMs: median(age), shown };
+  const s = window.blurStats;
+  $('fps').textContent = fmt(s.fps); $('mps').textContent = fmt(s.masksPerSecond);
+  $('seg').textContent = fmt(s.segmentMs); $('comp').textContent = fmt(s.compositeMs);
+  $('age').textContent = fmt(s.maskAgeMs); $('shown').textContent = shown;
 }, 500);
 
 $('start').onclick = async () => {
   $('start').disabled = true;
   setControlsDisabled(true);
   try {
-    stream = await navigator.mediaDevices.getUserMedia({ video: { width: W, height: H, frameRate: FPS } });
+    stream = await navigator.mediaDevices.getUserMedia({ video: { width: W, height: H, frameRate: { ideal: FPS } } });
     log('loading juturna in 2 workers (main, ml)...');
     const t0 = performance.now();
     jt = await Juturna.create({ workers: ['main', 'ml'] });

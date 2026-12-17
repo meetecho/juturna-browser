@@ -156,9 +156,11 @@ The demo runs `person_mask`, a portrait segmentation model on
 onnxruntime-web that writes the mask in the alpha channel, then
 `background_blur`, which blurs what the mask marks as background with numpy.
 `canvas.html` drops `background_blur` and composites on the page's own canvas:
-`filter: blur()` for the background, and `drawImage` respecting the per-pixel
-alpha of the mask for the soft edge. That saves a Worker and loses nothing,
-since the segmentation is the same.
+`filter: blur()` for the background, and the mask, scaled up by `drawImage`,
+cutting the person out with `globalCompositeOperation = 'destination-in'` for
+the soft edge. That saves a Worker, and lets the page show every camera frame
+with the latest mask while the model gets a smaller frame, at most one at a
+time and at its own rate.
 
 ## Feed text and objects
 

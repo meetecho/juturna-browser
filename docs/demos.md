@@ -38,7 +38,12 @@ segmentation model finds the person, and everything else is blurred.
 The main page asks the camera for 24 fps (`?fps=` changes it) and drops frames
 when the pipeline falls behind, so the delay does not build up (`?inflight=`
 sets how many frames may be in flight, three by default). The canvas version
-looks the same and blurs on the page instead of in the pipeline.
+blurs on the page instead of in the pipeline, asks the camera for 60 fps and
+shows every camera frame with the latest mask: the model runs on its own, on
+one frame at a time scaled to `?seg_w=` pixels wide (256 by default), at most
+`?seg_fps=` times a second (15 by default). It uses 2 onnxruntime threads
+unless `?maxThreads=` or the form says otherwise, because more threads keep
+spinning between frames and burn CPU without making the masks faster.
 
 ## Noise suppression
 
